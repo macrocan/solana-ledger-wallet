@@ -375,6 +375,13 @@ async function sign() {
     try { decodedNow = decodeForReview(d.tx, s.owner); } catch (e) { throw new Error(`签名前复核失败：${e?.message || e}`); }
     const match = C.summariesMatch(d.summary, decodedNow);
     if (!match.ok) throw new Error(match.reason);
+    // 代币：收款钱包地址无法从"ATA 已存在"的交易里解析出来，所以改用密码学绑定复核——
+    // 用核对页冻结的钱包地址重新推导 ATA，必须等于交易里真实的收款账户。
+    // 这样即便交易中没有创建 ATA 指令，收款方也仍被锁定在用户确认过的那个钱包上。
+    if (d.summary.asset === "TOKEN") {
+      const expectAta = getAssociatedTokenAddressSync(new PublicKey(d.summary.mint), new PublicKey(d.summary.to), false, TOKEN_PROGRAM_ID).toBase58();
+      if (decodedNow.destAta !== expectAta) throw new Error("签名前复核失败：代币收款账户不是核对页所示钱包的关联账户");
+    }
     log("请在 Ledger 上核对并确认交易…");
     // 核对可能花几分钟，签名前重新取 blockhash，减少"签完就过期"；交易内容不变
     const fresh = await s.connection.getLatestBlockhash("confirmed");
@@ -438,29 +445,28 @@ function startPolling(record) {
     if (!session || active !== record || gen !== pollGen) return;
     try {
       // 先读区块高度，再查签名状态（同单节点内先高度后状态可避免"先查空后超期"的误判）。
-      // 但跨节点（LB）仍可能高度领先、状态落后，所以 EXPIRED 还要经 shouldDeclareExpired 二次确认。
-      const height = await session.connection.getBlockHeight("confirmed");
+      // 高度用 finalized：不会回滚，且跨节点偏差远小于 confirmed，降低 LB 误判风险。
+      const height = await session.connection.getBlockHeight("finalized");
       const st = await session.connection.getSignatureStatuses([record.signature], { searchTransactionHistory: true });
       if (gen !== pollGen) return;
       const status = st.value[0] ? { confirmationStatus: st.value[0].confirmationStatus, err: st.value[0].err } : null;
       const next = C.decideStatus({ status, blockHeight: height, lastValidBlockHeight: record.lastValidBlockHeight });
       if (next === C.S.CONFIRMED) { finish(C.S.CONFIRMED, "交易已确认 ✅"); return; }
       if (next === C.S.FAILED_ONCHAIN) { finish(C.S.FAILED_ONCHAIN, `链上执行失败：${JSON.stringify(status.err)}`); return; }
-      if (next === C.S.EXPIRED) {
-        expiryStreak++;
-        // 连续足够多次都查不到，才认定过期；否则继续轮询（宁可多等，也不误导重签）
-        if (C.shouldDeclareExpired({ blockHeight: height, lastValidBlockHeight: record.lastValidBlockHeight, streak: expiryStreak })) {
-          finish(C.S.EXPIRED, "blockhash 已过期且链上未见该签名，这笔交易不会再被打包。可以安全地重新构建一笔新交易。");
-          return;
-        }
-      } else if (status) {
-        expiryStreak = 0; // 一旦看到签名，重置过期计数
+      // 严格连续计数：只有"查不到签名 且 高度超出安全余量"才算一次合格观测；
+      // 其它任何情况（看到签名、PENDING、高度未过余量）一律清零，不允许跨过不合格观测累计。
+      const qualifying = !status && C.pastExpiryMargin(height, record.lastValidBlockHeight);
+      expiryStreak = C.nextExpiryStreak(expiryStreak, qualifying);
+      if (qualifying && C.shouldDeclareExpired({ blockHeight: height, lastValidBlockHeight: record.lastValidBlockHeight, streak: expiryStreak })) {
+        finish(C.S.EXPIRED, "blockhash 已过期且链上未见该签名，这笔交易不会再被打包。可以安全地重新构建一笔新交易。");
+        return;
       }
       if (job.state === C.S.UNKNOWN) setState(C.S.PENDING);
       // still pending: rebroadcast the SAME signed bytes every few ticks (idempotent)
       if (!status && tick > 0 && tick % 3 === 0) { try { await session.connection.sendRawTransaction(Buffer.from(record.rawTxB64, "base64"), { skipPreflight: true, maxRetries: 0 }); } catch {} }
     } catch (e) {
       if (gen !== pollGen) return;
+      expiryStreak = 0; // 查询失败也算一次不合格观测，打断连续性
       log(`查询状态失败，稍后重试：${e?.message || e}`, "warn");
       if (job.state !== C.S.UNKNOWN) setState(C.S.UNKNOWN);
     }

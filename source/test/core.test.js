@@ -60,6 +60,25 @@ test("summariesMatch: fails closed on missing summaries", () => {
   assert.equal(C.summariesMatch(null, { asset: "SOL" }).ok, false);
   assert.equal(C.summariesMatch({ summary: null }, { asset: "SOL" }).ok, false);
   assert.equal(C.summariesMatch({ summary: { asset: "SOL" } }, null).ok, false);
+  // asset 缺失/为空不得蒙混过关
+  assert.equal(C.summariesMatch({ summary: {} }, {}).ok, false);
+});
+
+test("regression (audit): TOKEN transfer to an EXISTING ATA must not be blocked", () => {
+  // 收款方 ATA 已存在时交易里没有"创建 ATA"指令，解码器无法得出钱包地址 → decoded.to 缺失。
+  // 复核必须仍然通过；收款方由 destAta+mint 锁定（sign() 另用冻结的钱包地址重推 ATA 校验）。
+  const reviewed = { summary: { asset: "TOKEN", to: "WalletB", amount: "1.5", mint: "MintX", destAta: "AtaB", sourceAccount: "AtaA", priorityMicroLamports: null } };
+  const decodedExisting = { asset: "TOKEN", amount: "1.5", mint: "MintX", destAta: "AtaB", sourceAccount: "AtaA", priorityMicroLamports: null }; // 无 to
+  assert.equal(C.summariesMatch(reviewed, decodedExisting).ok, true, "ATA 已存在时不应被误拦");
+  // 有创建指令时解码器会带 to，也应通过
+  assert.equal(C.summariesMatch(reviewed, { ...decodedExisting, to: "WalletB" }).ok, true);
+  // 但篡改收款账户 / mint / 金额仍必须拦下
+  for (const [k, v] of [["destAta", "EvilAta"], ["mint", "EvilMint"], ["amount", "999"], ["sourceAccount", "Other"]]) {
+    assert.equal(C.summariesMatch(reviewed, { ...decodedExisting, [k]: v }).ok, false, `${k} 被改必须拦`);
+  }
+  // 解析不出收款账户或 mint 时宁可拒签
+  assert.equal(C.summariesMatch(reviewed, { ...decodedExisting, destAta: undefined }).ok, false);
+  assert.equal(C.summariesMatch(reviewed, { ...decodedExisting, mint: undefined }).ok, false);
 });
 
 // ---------- assets ----------
@@ -173,16 +192,54 @@ test("decideStatus: confirmed / failed / expired / still pending", () => {
   assert.equal(C.decideStatus({ status: null, blockHeight: 1001, lastValidBlockHeight: lv }), "EXPIRED");
 });
 
-test("shouldDeclareExpired: a single 'height past expiry, signature missing' observation is NOT enough (LB skew)", () => {
-  const lv = 1000;
-  // 落后节点查不到签名、领先节点报高度已超期：单次观测不能判过期
-  assert.equal(C.shouldDeclareExpired({ blockHeight: 1001, lastValidBlockHeight: lv, streak: 1 }), false);
-  // 连续 EXPIRY_CONFIRMATIONS 次才认定
-  assert.equal(C.shouldDeclareExpired({ blockHeight: 1001, lastValidBlockHeight: lv, streak: C.EXPIRY_CONFIRMATIONS }), true);
-  // 高度还没越过有效期时，无论 streak 多大都不判过期
-  assert.equal(C.shouldDeclareExpired({ blockHeight: 1000, lastValidBlockHeight: lv, streak: 99 }), false);
-  // 自定义阈值
-  assert.equal(C.shouldDeclareExpired({ blockHeight: 1001, lastValidBlockHeight: lv, streak: 3, threshold: 3 }), true);
+test("shouldDeclareExpired: needs height margin AND several consecutive observations (LB skew)", () => {
+  const lv = 1000, M = C.EXPIRY_HEIGHT_MARGIN, N = C.EXPIRY_CONFIRMATIONS;
+  const far = lv + M + 1; // 超出安全余量的高度
+  // 刚过有效期但没超出余量：即便观测很多次也不判过期（挡住落后几个区块的节点）
+  assert.equal(C.shouldDeclareExpired({ blockHeight: lv + 1, lastValidBlockHeight: lv, streak: 99 }), false);
+  assert.equal(C.shouldDeclareExpired({ blockHeight: lv + M, lastValidBlockHeight: lv, streak: 99 }), false);
+  // 超出余量但观测次数不够
+  assert.equal(C.shouldDeclareExpired({ blockHeight: far, lastValidBlockHeight: lv, streak: N - 1 }), false);
+  // 余量 + 足够次数才认定
+  assert.equal(C.shouldDeclareExpired({ blockHeight: far, lastValidBlockHeight: lv, streak: N }), true);
+  // 余量必须 > 0，阈值必须 > 2（安审要求留安全余量）
+  assert.ok(M > 0 && N > 2);
+  // 非法高度不得判过期
+  assert.equal(C.shouldDeclareExpired({ blockHeight: NaN, lastValidBlockHeight: lv, streak: 99 }), false);
+});
+
+test("nextExpiryStreak: strictly consecutive — any non-qualifying tick resets to 0", () => {
+  let s = 0;
+  s = C.nextExpiryStreak(s, true);  assert.equal(s, 1);
+  s = C.nextExpiryStreak(s, true);  assert.equal(s, 2);
+  // 中间一次不合格（如 PENDING 且签名为空、高度落到落后节点）必须清零
+  s = C.nextExpiryStreak(s, false); assert.equal(s, 0);
+  s = C.nextExpiryStreak(s, true);  assert.equal(s, 1);
+  // 从零开始的不合格观测保持 0
+  assert.equal(C.nextExpiryStreak(0, false), 0);
+  // 异常输入不会产出 NaN
+  assert.equal(C.nextExpiryStreak(undefined, true), 1);
+  assert.equal(C.nextExpiryStreak(NaN, true), 1);
+});
+
+test("regression: a lagging node cannot accumulate an expiry verdict across PENDING ticks", () => {
+  const lv = 1000, M = C.EXPIRY_HEIGHT_MARGIN, N = C.EXPIRY_CONFIRMATIONS;
+  // 模拟 LB：领先节点(高超期)与落后节点(低高度)交替返回，签名始终查不到
+  const heights = [lv + M + 5, lv + 1, lv + M + 5, lv + 1, lv + M + 5, lv + 1, lv + M + 5, lv + 1];
+  let streak = 0, declared = false;
+  for (const h of heights) {
+    const qualifying = C.pastExpiryMargin(h, lv); // status 为 null
+    streak = C.nextExpiryStreak(streak, qualifying);
+    if (qualifying && C.shouldDeclareExpired({ blockHeight: h, lastValidBlockHeight: lv, streak })) declared = true;
+  }
+  assert.equal(declared, false, "交替命中落后节点时绝不能判过期");
+  // 对照：真正连续 N 次合格观测则应判过期
+  let s2 = 0, ok = false;
+  for (let i = 0; i < N; i++) {
+    s2 = C.nextExpiryStreak(s2, true);
+    if (C.shouldDeclareExpired({ blockHeight: lv + M + 5, lastValidBlockHeight: lv, streak: s2 })) ok = true;
+  }
+  assert.equal(ok, true);
 });
 
 test("regression (review #3): simulated 'RPC accepted but response lost' resolves to CONFIRMED via original signature, no re-sign", () => {

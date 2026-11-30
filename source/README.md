@@ -63,6 +63,10 @@ pnpm preview                     # 在 http://127.0.0.1:4173 打开，用 Chrome
 
 因此本版**保持 CSP 现状**（保留自定义 RPC 能力），把防线放在"签名前复核 + 设备确认"上。如果将来把 RPC 改成经你自托管代理转发，则可以把 `connect-src` 收窄到代理单一主机，获得更强的纵深防御。
 
+## 依赖漏洞处置
+
+安全扫描告警的逐项结论（已修复项，以及无补丁 / 不可触发项的证据）见 [SECURITY-DEPS.md](SECURITY-DEPS.md)。判断依据是"该依赖是否被打进单文件产物、漏洞路径在浏览器构建下是否可达"，而非仅看版本号。
+
 ## 代码结构
 
 - `src/core.js` — 纯逻辑，无第三方依赖：金额、网络校验、资产 key、收款方 / 预算检查、Ledger 错误分类、状态机、持久化记录。`test/core.test.js` 覆盖这些。
@@ -77,6 +81,8 @@ Ledger Solana App 若对 `createAssociatedTokenAccountIdempotent` 提示需要 B
 ## v2.2 变更
 - 主网默认节点改为 publicnode（官方主网节点拒绝浏览器跨域）；代币列表查询失败不再阻塞 SOL 转账，可按 mint 手动添加代币（读 owner 的 ATA，不依赖索引）。
 - 可选优先费（ComputeBudget SetComputeUnitLimit + SetComputeUnitPrice），核对页显示上限；预算按基础费 + 优先费上限保守计算。
-- 轮询先读区块高度再查签名状态（否则可能把已上链交易误判为过期而重发）；processed 级别的失败不作最终结论。
+- 轮询先读区块高度再查签名状态（否则可能把已上链交易误判为过期而重发）；processed 级别的失败不作最终结论。高度改用 **finalized** 承诺读取（不回滚、跨节点偏差小）。
+- 过期判定三重防护：高度须超出有效期 **`EXPIRY_HEIGHT_MARGIN`(150 区块)** 安全余量；须 **严格连续 `EXPIRY_CONFIRMATIONS`(4) 次**合格观测，中间任何一次不合格（看到签名 / PENDING / 高度未过余量 / 查询异常）都清零，不允许跨过不合格观测累计。
 - 未完结交易记录按 网络+账户 分槽；签名前重取 blockhash；转出后余额不得低于免租最低额；收款 ATA 地址若被占为普通账户仍走 idempotent 创建。
 - 签名前对即将发送的事务重新解析（`decodeForReview`）并与确认页摘要逐项比对（`summariesMatch`），不一致拒绝签名——挡住"确认后页面状态被改写、实际签另一笔"的路径；核对页增加来源提示。CSP 的 `connect-src https:` 取舍与威胁模型见上文专门一节。
+- 代币复核只比对解码器一定会输出的字段：收款方 ATA **已存在**时交易里没有创建指令、解析不出钱包地址，故不比 `to`，改由 `destAta`+`mint` 锁定，并在 `sign()` 里用冻结的钱包地址重推 ATA 二次校验。**修复了"向已有 ATA 的地址转 SPL 被误拦"的回归。** SOL 仍比对 `to`。

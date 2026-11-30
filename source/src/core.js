@@ -108,27 +108,38 @@ export function isBase58(s) {
   return typeof s === "string" && BASE58_RE.test(s);
 }
 
-// 核对页展示的关键字段：用户在页面上亲眼确认的就是这几个。签名前会拿"即将签的这笔 tx"
-// 重新解析一遍，与这些字段逐项比对；任何一项变了都拒绝签名。这挡住了"确认之后、签名之前
-// 页面状态被改写（XSS 或注入）导致实际签的是另一笔交易"的路径。
+// 签名前复核：拿"即将签的这笔 tx"重新解析一遍，与核对页冻结的摘要逐项比对；任何一项变了都拒绝签名。
+// 这挡住了"确认之后、签名之前页面状态被改写（XSS 或注入）导致实际签的是另一笔交易"的路径。
 //
-// 不比较 `from`：decodeForReview 不输出 sender（它在解析时直接断言转出方必须是 owner，
-// 否则抛错），因此比对 from 只会让每一笔正常交易都被误拦。转出方安全由解码器的断言保证。
-const SUMMARY_KEY_FIELDS = ["asset", "to", "amount", "mint", "destAta", "sourceAccount", "priorityMicroLamports"];
+// 只比较**解码器一定会输出**的字段，否则正常交易会被误拦：
+//   * 不比 `from`：解码器不输出 sender，而是直接断言转出方必须是 owner（否则抛错）。
+//   * 不比 `to`（收款钱包地址）：代币转账在收款方 ATA 已存在时没有"创建 ATA"指令，
+//     交易里根本不含钱包地址，解码器无法输出 `to`。收款方由 `destAta` + `mint` 唯一确定——
+//     build() 已校验 destAta === ATA(mint, 收款钱包)，二者是密码学绑定，改收款方必然改 destAta。
+//     SOL 转账则由解码器输出的 `to` 参与比对（见下）。
+const COMMON_KEY_FIELDS = ["asset", "amount", "mint", "destAta", "sourceAccount", "priorityMicroLamports"];
 
 /**
  * Compare the review-time summary against the freshly re-decoded summary of the tx about to be signed.
- * Returns { ok, reason }. Strict: any missing/differing key field fails closed.
- * Non-key fields (fee, ataRent, display strings, cluster) are intentionally excluded — fee can't
- * be changed by an attacker without changing the message the user already approved on-screen.
+ * Returns { ok, reason }. Fails closed on any missing/differing key field.
+ * SOL transfers additionally compare `to` (the decoder always emits it for System transfers).
+ * Display-only fields (fee, ataRent, cluster) are excluded: they cannot change without changing
+ * the message the user already approved on the Ledger screen.
  */
 export function summariesMatch(reviewed, decoded) {
   const a = reviewed && reviewed.summary ? reviewed.summary : reviewed;
   if (!a || !decoded) return { ok: false, reason: "摘要缺失" };
-  for (const k of SUMMARY_KEY_FIELDS) {
+  // 资产类型必须一致，且不能为空——避免用"两边都缺字段"蒙混过关
+  if (!a.asset || a.asset !== decoded.asset) return { ok: false, reason: "核对内容与即将签名的不一致：asset" };
+  const fields = a.asset === "SOL" ? [...COMMON_KEY_FIELDS, "to"] : COMMON_KEY_FIELDS;
+  for (const k of fields) {
     const av = a[k] ?? null;
     const bv = decoded[k] ?? null;
     if (av !== bv) return { ok: false, reason: `核对内容与即将签名的不一致：${k}` };
+  }
+  // 代币转账必须真的解析出收款账户与 mint，否则视为复核失败（宁可拒签）
+  if (a.asset === "TOKEN" && (!decoded.destAta || !decoded.mint)) {
+    return { ok: false, reason: "复核失败：未能从交易中解析出代币收款账户或 mint" };
   }
   return { ok: true, reason: "" };
 }
@@ -297,11 +308,16 @@ export function classifyBroadcastError(err) {
   return S.UNKNOWN;
 }
 
-// blockhash 过期判定需要连续观测到的次数。RPC 背后常是负载均衡（Helius / QuickNode），
-// getBlockHeight 与 getSignatureStatuses 可能落到进度不同的节点：领先节点报高度已越过有效期，
-// 落后节点查不到签名。单次观测就判 EXPIRED 会把"其实已上链"的交易误判为过期，引导用户重签造成重复付款。
-// 因此要求连续 EXPIRY_CONFIRMATIONS 次都观测到"签名不存在 且 高度已越过有效期"才认定过期。
-export const EXPIRY_CONFIRMATIONS = 2;
+// blockhash 过期判定。RPC 背后常是负载均衡（Helius / QuickNode），getBlockHeight 与
+// getSignatureStatuses 可能落到进度不同的节点：领先节点报高度已越过有效期，落后节点查不到签名。
+// 误判 EXPIRED 会引导用户重签造成重复付款，所以宁可多等。三重防护：
+//   1) 高度必须**超出有效期一段安全余量**（EXPIRY_HEIGHT_MARGIN），单台节点落后几个区块也不足以触发；
+//   2) 必须**严格连续** EXPIRY_CONFIRMATIONS 次观测到"签名不存在且高度已过余量"，
+//      中间任何一次不满足（含 PENDING、查询异常）都清零；
+//   3) 轮询用 finalized 承诺读高度，finalized 不会被回滚，跨节点偏差也远小于 confirmed。
+export const EXPIRY_CONFIRMATIONS = 4;
+// 安全余量：约 150 个区块 ≈ 1 分钟出块时间，远超常见 LB 节点间偏差。
+export const EXPIRY_HEIGHT_MARGIN = 150;
 
 /**
  * Decide a pending tx's state from getSignatureStatuses + current block height.
@@ -317,14 +333,30 @@ export function decideStatus({ status, blockHeight, lastValidBlockHeight }) {
   return S.PENDING;
 }
 
+/** Height must clear lastValidBlockHeight by this margin before expiry is even considered. */
+export function pastExpiryMargin(blockHeight, lastValidBlockHeight, margin = EXPIRY_HEIGHT_MARGIN) {
+  return Number.isFinite(blockHeight) && Number.isFinite(lastValidBlockHeight)
+    && blockHeight > lastValidBlockHeight + margin;
+}
+
 /**
  * Guard the EXPIRED verdict against cross-node height skew.
- * Returns true only after `streak` consecutive observations of "signature missing AND height past lastValidBlockHeight".
- * streak: how many consecutive such observations (including this one) have been seen.
- * threshold: required confirmations (default EXPIRY_CONFIRMATIONS).
+ * True only when the height clears the safety margin AND `streak` **strictly consecutive**
+ * qualifying observations have been seen. The caller MUST reset streak to 0 on any
+ * non-qualifying tick (signature found, height not past margin, or a failed query).
  */
-export function shouldDeclareExpired({ blockHeight, lastValidBlockHeight, streak, threshold = EXPIRY_CONFIRMATIONS }) {
-  return blockHeight > lastValidBlockHeight && streak >= threshold;
+export function shouldDeclareExpired({ blockHeight, lastValidBlockHeight, streak, threshold = EXPIRY_CONFIRMATIONS, margin = EXPIRY_HEIGHT_MARGIN }) {
+  return pastExpiryMargin(blockHeight, lastValidBlockHeight, margin) && streak >= threshold;
+}
+
+/**
+ * Advance the strictly-consecutive expiry counter.
+ * `qualifying` = this tick observed "signature missing AND height past the safety margin".
+ * Anything else resets to 0 — including PENDING with no signature (the height read may have
+ * landed on a lagging node), so a streak can never span a non-qualifying observation.
+ */
+export function nextExpiryStreak(streak, qualifying) {
+  return qualifying ? (Number.isFinite(streak) && streak > 0 ? streak : 0) + 1 : 0;
 }
 
 // ---------- base58 (tiny encoder so we don't add a dependency just for signatures) ----------
