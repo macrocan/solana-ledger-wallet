@@ -39,13 +39,14 @@ pnpm preview                     # 在 http://127.0.0.1:4173 打开，用 Chrome
 |---|---|
 | 1 代币选择错位 | 资产以 `programId:mint:account` 为 key；刷新结果先在局部变量里拼完整再一次性替换；刷新开始即标记余额过期，失败或被更新的刷新覆盖时不允许发送 |
 | 2 网络识别 | 连接时 `getGenesisHash` 与所选集群比对，不符拒绝；`{cluster, genesisHash, rpcUrl, connection}` 冻结进 session，浏览器链接和持久化记录都取自 session |
-| 3 重复付款 | 显式状态机（`core.js` 中 `S` / `transition`），非法跳转直接抛错；签名后先持久化再广播；只有 preflight 模拟失败算"未发出"，其它错误一律进入"状态未知"并查询原签名；轮询期间重发同一份已签名交易；`beforeunload` 拦截 |
-| 4 远程代码 / 注入 | 依赖锁定版本并本地打包成单文件，页面带 CSP（`script-src` 不含任何远程主机，只允许本文件内联的代码运行）；所有 RPC 数据只走 `textContent` / 属性赋值；地址、余额、签名在进入 UI 前先做格式校验（`buildTokenList`、`explorerTxUrl`）；**签名前把即将发送的事务重新解析一遍，与确认页展示的收款方 / mint / 数量 / 优先费逐项比对，不一致直接拒绝、不交给 Ledger 签**（`core.js` 的 `summariesMatch`）；核对页常驻来源提示 |
+| 3 重复付款 | 显式状态机（`core.js` 中 `S` / `transition`），非法跳转直接抛错；签名后先持久化再广播；只有 preflight 模拟失败算"未发出"，其它错误一律进入"状态未知"并查询原签名；轮询期间重发同一份已签名交易；`beforeunload` 拦截。**过期判定（复审加固）**：高度用 **finalized** 读取；须超出有效期 `EXPIRY_HEIGHT_MARGIN`(150 区块) 安全余量；须**严格连续** `EXPIRY_CONFIRMATIONS`(4) 次合格观测，中间任何一次不合格（看到签名 / PENDING / 高度未过余量 / 查询异常）都清零（`nextExpiryStreak`），杜绝负载均衡节点偏差导致的误判重签 |
+| 4 远程代码 / 注入 | 依赖锁定版本并本地打包成单文件，页面带 CSP（`script-src` 不含任何远程主机，只允许本文件内联的代码运行）；所有 RPC 数据只走 `textContent` / 属性赋值；地址、余额、签名在进入 UI 前先做格式校验（`buildTokenList`、`explorerTxUrl`）；**签名前把即将发送的事务重新解析一遍，与确认页展示的收款方 / mint / 数量 / 优先费逐项比对，不一致直接拒绝、不交给 Ledger 签**（`core.js` 的 `summariesMatch`）；核对页摘要在确认时冻结；核对页常驻来源提示 |
+| 复审：代币复核误拦 | 收款方 ATA **已存在**时交易里没有创建 ATA 指令，解析不出钱包地址。故 TOKEN 不比对 `to`，改由 `destAta` + `mint` 锁定收款方，并在 `sign()` 中用**冻结的钱包地址重推 ATA** 与实际收款账户二次校验（密码学绑定）。SOL 仍比对 `to`；`asset` 不得为空，解析不出 `destAta`/`mint` 一律拒签。**修复了向已有 ATA 地址转 SPL 被误拦的回归** |
 | 5 Token-2022 | 本版本列出但**不允许转出**（标注"暂不支持"），避免 Scaled UI Amount / Transfer Fee / Transfer Hook 下显示量与实际量不一致 |
 | 6 账户 / 路径绑定 | `getAddress(path, true)` 要求设备显示地址；session 冻结；发送流程中锁定刷新、断开和网络控件；设备中途断开不影响链上状态查询，本笔结束后自动断开 |
 | ATA 竞态 | `createAssociatedTokenAccountIdempotentInstruction` |
 | 预算 | 构建时核算 手续费 + ATA 租金 + 转账额；向不存在的地址转 SOL 时要求不低于免租最低额 |
-| blockhash | `getLatestBlockhash("confirmed")`，preflightCommitment 同步为 confirmed；有效期靠 `lastValidBlockHeight` 判断 |
+| blockhash | 构建与签名前均取 `getLatestBlockhash("confirmed")`，preflightCommitment 同步为 confirmed；有效期靠 `lastValidBlockHeight` 判断。**轮询判过期时改用 finalized 高度 + 安全余量 + 严格连续计数**（见"3 重复付款"） |
 | 地址类型 | 收款地址必须在曲线上、不是程序、不是代币账户、由 System Program 管理 |
 | 多个代币账户 | 每个账户单独列出并显示账户地址，选项里带账户后缀 |
 | u64 / 输入长度 | `parseAmount` 校验长度、格式、小数位、u64 上限 |
