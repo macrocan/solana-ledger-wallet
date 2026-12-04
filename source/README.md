@@ -42,6 +42,8 @@ pnpm preview                     # 在 http://127.0.0.1:4173 打开，用 Chrome
 | 3 重复付款 | 显式状态机（`core.js` 中 `S` / `transition`），非法跳转直接抛错；签名后先持久化再广播；只有 preflight 模拟失败算"未发出"，其它错误一律进入"状态未知"并查询原签名；轮询期间重发同一份已签名交易；`beforeunload` 拦截。**过期判定（复审加固）**：高度用 **finalized** 读取；须超出有效期 `EXPIRY_HEIGHT_MARGIN`(150 区块) 安全余量；须**严格连续** `EXPIRY_CONFIRMATIONS`(4) 次合格观测，中间任何一次不合格（看到签名 / PENDING / 高度未过余量 / 查询异常）都清零（`nextExpiryStreak`），杜绝负载均衡节点偏差导致的误判重签 |
 | 4 远程代码 / 注入 | 依赖锁定版本并本地打包成单文件，页面带 CSP（`script-src` 不含任何远程主机，只允许本文件内联的代码运行）；所有 RPC 数据只走 `textContent` / 属性赋值；地址、余额、签名在进入 UI 前先做格式校验（`buildTokenList`、`explorerTxUrl`）；**签名前把即将发送的事务重新解析一遍，与确认页展示的收款方 / mint / 数量 / 优先费逐项比对，不一致直接拒绝、不交给 Ledger 签**（`core.js` 的 `summariesMatch`）；核对页摘要在确认时冻结；核对页常驻来源提示 |
 | 复审：代币复核误拦 | 收款方 ATA **已存在**时交易里没有创建 ATA 指令，解析不出钱包地址。故 TOKEN 不比对 `to`，改由 `destAta` + `mint` 锁定收款方，并在 `sign()` 中用**冻结的钱包地址重推 ATA** 与实际收款账户二次校验（密码学绑定）。SOL 仍比对 `to`；`asset` 不得为空，解析不出 `destAta`/`mint` 一律拒签。**修复了向已有 ATA 地址转 SPL 被误拦的回归** |
+| 复审：复核可绕过 / 窗口 | `decodeForReview` 校验指令形状——转账恰好 1 笔、ATA/CU上限/CU单价各最多 1 条（`checkInstructionShape`），杜绝"后一条覆盖前一条、前置恶意转账被隐藏"；CU 上限纳入比对。复核移到取完 blockhash 之后、对**即将交给 Ledger 的消息字节**反解出的交易进行，消除窗口。**明确：复核不防 XSS**，XSS 可直接用 `navigator.hid` 绕过 `sign()`，真正兜底是 Ledger 屏幕 |
+| 复审：RPC 谎报模拟失败 | 首次广播收到 "simulation failed" 时不直接判"未发出"，先用原签名查链上：查不到才放行重发，查到即转轮询，查询失败按"未知"处理。避免恶意/故障 RPC 造成重复付款 |
 | 5 Token-2022 | 本版本列出但**不允许转出**（标注"暂不支持"），避免 Scaled UI Amount / Transfer Fee / Transfer Hook 下显示量与实际量不一致 |
 | 6 账户 / 路径绑定 | `getAddress(path, true)` 要求设备显示地址；session 冻结；发送流程中锁定刷新、断开和网络控件；设备中途断开不影响链上状态查询，本笔结束后自动断开 |
 | ATA 竞态 | `createAssociatedTokenAccountIdempotentInstruction` |
@@ -60,7 +62,11 @@ pnpm preview                     # 在 http://127.0.0.1:4173 打开，用 Chrome
 
 **`script-src` 含 `'unsafe-inline'`。** 单文件内联产物必须如此。但这里的 `'self'` 实际就是**这一个文件本身**，没有任何可加载的外部脚本——真正的注入面只存在于"本文件内部已出现 XSS"。
 
-**在"页面已出现 XSS"这一前提下，`connect-src: https:` 的额外危害有限**：攻击者已能在本页 JS 上下文里执行代码，就能直接构造 `Transaction`、直接 `fetch`；网络白名单挡不住"诱导用户签别的交易"——而后者才是真正的最坏情况。**对付它的有效手段不是 CSP，而是：① 签名前对即将发送的事务重新解析、与确认页逐项比对（不一致拒不签名）；② Ledger 屏幕作为最后一道防线确认收款方与数量。** 两者都已实现。
+**在"页面已出现 XSS"这一前提下，`connect-src: https:` 的额外危害有限**：攻击者已能在本页 JS 上下文里执行代码，就能直接构造 `Transaction`、直接 `fetch`；网络白名单挡不住"诱导用户签别的交易"——而后者才是真正的最坏情况。
+
+**但必须讲清楚：签名前复核并不能防住 XSS。** 页面被攻陷后，攻击代码可以完全绕开 `sign()`，直接用 `navigator.hid.getDevices()` 拿到用户已授权的 Ledger、自行构造并发送签名请求。签名前复核（`decodeForReview` + `summariesMatch`）覆盖的只是"**确认之后、签名之前交易被经页面状态替换**"这一条路径，不是 XSS 防线。
+
+**能真正兜住的只有 Ledger 设备屏幕**：它会逐条显示交易指令（收款方、数量），用户必须在设备上核对并确认。页面上的任何提示、复核都只是辅助，最终以设备屏幕为准。这也是本工具"私钥不离开设备、页面不加载远程脚本"的设计前提。
 
 因此本版**保持 CSP 现状**（保留自定义 RPC 能力），把防线放在"签名前复核 + 设备确认"上。如果将来把 RPC 改成经你自托管代理转发，则可以把 `connect-src` 收窄到代理单一主机，获得更强的纵深防御。
 
@@ -85,5 +91,7 @@ Ledger Solana App 若对 `createAssociatedTokenAccountIdempotent` 提示需要 B
 - 轮询先读区块高度再查签名状态（否则可能把已上链交易误判为过期而重发）；processed 级别的失败不作最终结论。高度改用 **finalized** 承诺读取（不回滚、跨节点偏差小）。
 - 过期判定三重防护：高度须超出有效期 **`EXPIRY_HEIGHT_MARGIN`(150 区块)** 安全余量；须 **严格连续 `EXPIRY_CONFIRMATIONS`(4) 次**合格观测，中间任何一次不合格（看到签名 / PENDING / 高度未过余量 / 查询异常）都清零，不允许跨过不合格观测累计。
 - 未完结交易记录按 网络+账户 分槽；签名前重取 blockhash；转出后余额不得低于免租最低额；收款 ATA 地址若被占为普通账户仍走 idempotent 创建。
-- 签名前对即将发送的事务重新解析（`decodeForReview`）并与确认页摘要逐项比对（`summariesMatch`），不一致拒绝签名——挡住"确认后页面状态被改写、实际签另一笔"的路径；核对页增加来源提示。CSP 的 `connect-src https:` 取舍与威胁模型见上文专门一节。
+- 首次广播若收到含 "simulation failed" 的错误，**不再直接判为"未发出"**：先用原签名查一次链上，确认查不到才放行重发；查到即转入正常轮询；查询本身失败则按"未知"处理、绝不删记录放行。杜绝恶意/故障 RPC 谎报模拟失败导致的重复付款。
+- 依赖漏洞处置见 [SECURITY-DEPS.md](SECURITY-DEPS.md)：`pnpm.overrides` **只针对 jayson**、写死精确版本（`jayson>uuid=11.1.1`、`jayson>stream-json=3.9.0`），不再全局降级 rpc-websockets 所需的 uuid 14；`.nvmrc`、`engines` 改为精确版本（node 24.17.0、pnpm 10.18.0）。
+- 签名前对**即将交给 Ledger 的消息字节**反解（`Transaction.populate(Message.from(message))`）并重新解析，与确认页摘要逐项比对（`summariesMatch`），在取完 blockhash 之后、序列化之前进行——挡住"确认后交易被经页面状态替换"的路径（**注意：这不防 XSS**，详见上方威胁模型一节）。`decodeForReview` 校验每类指令数量（转账恰好 1 笔，ATA/CU上限/CU单价各最多 1 条），杜绝"前置一笔恶意转账被后一笔覆盖"的绕过；CU 上限纳入比对。核对页增加来源提示。
 - 代币复核只比对解码器一定会输出的字段：收款方 ATA **已存在**时交易里没有创建指令、解析不出钱包地址，故不比 `to`，改由 `destAta`+`mint` 锁定，并在 `sign()` 里用冻结的钱包地址重推 ATA 二次校验。**修复了"向已有 ATA 的地址转 SPL 被误拦"的回归。** SOL 仍比对 `to`。

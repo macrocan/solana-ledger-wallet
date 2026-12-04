@@ -7,7 +7,7 @@
 
 import { Buffer } from "buffer";
 import {
-  Connection, PublicKey, Transaction, SystemProgram, SystemInstruction, ComputeBudgetProgram, ComputeBudgetInstruction,
+  Connection, PublicKey, Transaction, Message, SystemProgram, SystemInstruction, ComputeBudgetProgram, ComputeBudgetInstruction,
 } from "@solana/web3.js";
 import {
   TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID, ACCOUNT_SIZE,
@@ -302,18 +302,27 @@ async function build() {
   }
 }
 
-/** Walk the real instructions and extract what the user must verify. */
+/**
+ * Walk the real instructions and extract what the user must verify.
+ * Throws on anything unexpected. Crucially, it counts instructions per type and rejects
+ * duplicates via C.checkInstructionShape — otherwise a later instruction of the same kind would
+ * silently overwrite an earlier one in `out`, and a prepended "transfer to attacker" would hide
+ * behind the legitimate one.
+ */
 function decodeForReview(tx, owner) {
   const out = { ataCreate: null };
+  const counts = { transfers: 0, ataCreates: 0, cuLimits: 0, cuPrices: 0 };
   for (const ix of tx.instructions) {
     const pid = ix.programId;
     if (pid.equals(SystemProgram.programId)) {
       const d = SystemInstruction.decodeTransfer(ix);
       if (!d.fromPubkey.equals(owner)) throw new Error("内部校验失败：SOL 转出方不是当前账户");
+      counts.transfers++;
       out.to = d.toPubkey.toBase58(); out.amount = C.formatAmount(BigInt(d.lamports), 9); out.asset = "SOL";
     } else if (pid.equals(TOKEN_PROGRAM_ID)) {
       const d = decodeTransferCheckedInstruction(ix, TOKEN_PROGRAM_ID);
       if (!d.keys.owner.pubkey.equals(owner)) throw new Error("内部校验失败：代币转出方不是当前账户");
+      counts.transfers++;
       out.mint = d.keys.mint.pubkey.toBase58();
       out.amount = C.formatAmount(d.data.amount, d.data.decimals);
       out.destAta = d.keys.destination.pubkey.toBase58();
@@ -321,16 +330,26 @@ function decodeForReview(tx, owner) {
       out.asset = "TOKEN";
     } else if (pid.equals(ComputeBudgetProgram.programId)) {
       const t = ComputeBudgetInstruction.decodeInstructionType(ix);
-      if (t !== "SetComputeUnitLimit" && t !== "SetComputeUnitPrice") throw new Error(`内部校验失败：预期外的 ComputeBudget 指令 ${t}`);
-      if (t === "SetComputeUnitPrice") out.priorityMicroLamports = String(ComputeBudgetInstruction.decodeSetComputeUnitPrice(ix).microLamports);
+      if (t === "SetComputeUnitLimit") {
+        counts.cuLimits++;
+        out.cuLimit = String(ComputeBudgetInstruction.decodeSetComputeUnitLimit(ix).units);
+      } else if (t === "SetComputeUnitPrice") {
+        counts.cuPrices++;
+        out.priorityMicroLamports = String(ComputeBudgetInstruction.decodeSetComputeUnitPrice(ix).microLamports);
+      } else {
+        throw new Error(`内部校验失败：预期外的 ComputeBudget 指令 ${t}`);
+      }
     } else if (pid.equals(ASSOCIATED_TOKEN_PROGRAM_ID)) {
       // keys: [payer, ata, owner, mint, system, token]
       if (!ix.keys[0].pubkey.equals(owner)) throw new Error("内部校验失败：ATA 付款方不是当前账户");
+      counts.ataCreates++;
       out.ataCreate = { ata: ix.keys[1].pubkey.toBase58(), owner: ix.keys[2].pubkey.toBase58(), mint: ix.keys[3].pubkey.toBase58() };
     } else {
       throw new Error(`内部校验失败：交易中出现了预期外的程序 ${pid.toBase58()}`);
     }
   }
+  const shape = C.checkInstructionShape(counts);
+  if (!shape.ok) throw new Error(`内部校验失败：${shape.reason}`);
   if (out.asset === "TOKEN") {
     // the token destination must be the ATA of the wallet address we are reviewing
     const walletTo = out.ataCreate?.owner ?? null;
@@ -368,11 +387,17 @@ async function sign() {
   setState(C.S.SIGNING);
   let record;
   try {
-    // Re-decode the exact tx we are about to sign and compare against what the user confirmed on the
-    // review page. Catches any post-confirm tampering that swapped instructions before we hand it to
-    // the Ledger. Falls closed: a mismatch aborts signing and never reaches the device.
+    log("请在 Ledger 上核对并确认交易…");
+    // 核对可能花几分钟，签名前重新取 blockhash，减少"签完就过期"；交易内容不变
+    const fresh = await s.connection.getLatestBlockhash("confirmed");
+    d.tx.recentBlockhash = fresh.blockhash; d.blockhash = fresh.blockhash; d.lastValidBlockHeight = fresh.lastValidBlockHeight;
+    // 复核放在"取完 blockhash 之后"，并且不是解析 d.tx，而是解析**即将交给 Ledger 的那串 message 字节**
+    // 反解出来的事务（Transaction.populate(Message.from(message))）。这样复核对象与签名字节严格同源，
+    // 复核到签名之间不存在任何窗口。之前复核放在取 blockhash 之前、解析的是可变的 d.tx，那段窗口的改动查不到。
+    const message = d.tx.serializeMessage();
+    const txToSign = Transaction.populate(Message.from(message));
     let decodedNow;
-    try { decodedNow = decodeForReview(d.tx, s.owner); } catch (e) { throw new Error(`签名前复核失败：${e?.message || e}`); }
+    try { decodedNow = decodeForReview(txToSign, s.owner); } catch (e) { throw new Error(`签名前复核失败：${e?.message || e}`); }
     const match = C.summariesMatch(d.summary, decodedNow);
     if (!match.ok) throw new Error(match.reason);
     // 代币：收款钱包地址无法从"ATA 已存在"的交易里解析出来，所以改用密码学绑定复核——
@@ -382,11 +407,6 @@ async function sign() {
       const expectAta = getAssociatedTokenAddressSync(new PublicKey(d.summary.mint), new PublicKey(d.summary.to), false, TOKEN_PROGRAM_ID).toBase58();
       if (decodedNow.destAta !== expectAta) throw new Error("签名前复核失败：代币收款账户不是核对页所示钱包的关联账户");
     }
-    log("请在 Ledger 上核对并确认交易…");
-    // 核对可能花几分钟，签名前重新取 blockhash，减少"签完就过期"；交易内容不变
-    const fresh = await s.connection.getLatestBlockhash("confirmed");
-    d.tx.recentBlockhash = fresh.blockhash; d.blockhash = fresh.blockhash; d.lastValidBlockHeight = fresh.lastValidBlockHeight;
-    const message = d.tx.serializeMessage();
     const { signature } = await s.ledger.signTransaction(s.path, message);
     d.tx.addSignature(s.owner, Buffer.from(signature));
     const raw = d.tx.serialize(); // verifies the signature; throws if it doesn't match owner
@@ -421,9 +441,30 @@ async function broadcast(record, first) {
   } catch (e) {
     const next = C.classifyBroadcastError(e);
     if (next === C.S.PRESEND_FAILED && first) {
-      log(`广播被拒（交易未进入网络）：${e?.message || e}`, "err");
-      localStorage.removeItem(C.jobStorageKey(record.cluster, record.owner)); active = null;
-      setState(C.S.PRESEND_FAILED);
+      // 不能让 RPC 一句"simulation failed"就认定交易没发出——它可能已经转发。
+      // 放行重发之前，先用原签名查一次链上：只有确认查不到，才当作"未进入网络"。
+      log(`广播被拒，先核对链上是否已发出：${e?.message || e}`, "warn");
+      let onChain;
+      try {
+        const st = await s.connection.getSignatureStatuses([record.signature], { searchTransactionHistory: true });
+        onChain = st.value[0];
+      } catch (probeErr) {
+        // 查询本身失败：无法确认，按"未知"处理，绝不删记录、绝不放行重发
+        log(`核对链上失败：${probeErr?.message || probeErr}。按结果未知处理，继续轮询原签名`, "warn");
+        if (job.state !== C.S.UNKNOWN) setState(C.S.UNKNOWN);
+        startPolling(record);
+        return;
+      }
+      if (!onChain) {
+        log(`广播被拒且链上未见该签名（交易未进入网络）：${e?.message || e}`, "err");
+        localStorage.removeItem(C.jobStorageKey(record.cluster, record.owner)); active = null;
+        setState(C.S.PRESEND_FAILED);
+        return;
+      }
+      // 链上已存在该签名 → 其实发出去了，转入正常轮询
+      log(`链上已存在该签名，交易实际已发出，继续等待确认`, "warn");
+      if (job.state !== C.S.PENDING) setState(C.S.PENDING);
+      startPolling(record);
       return;
     }
     log(`广播结果未知：${e?.message || e}。交易可能已发出，正在查询链上状态…`, "warn");

@@ -109,7 +109,9 @@ export function isBase58(s) {
 }
 
 // 签名前复核：拿"即将签的这笔 tx"重新解析一遍，与核对页冻结的摘要逐项比对；任何一项变了都拒绝签名。
-// 这挡住了"确认之后、签名之前页面状态被改写（XSS 或注入）导致实际签的是另一笔交易"的路径。
+// 它挡的是"确认之后、签名之前交易被替换成另一份"（经页面状态被改动这一路径）。
+// 注意：它**不能**防住页面已被 XSS 攻陷——攻击代码可以绕过 sign() 直接用 navigator.hid 向设备发签名请求。
+// 真正兜底的是 Ledger 屏幕逐条显示指令、由用户确认。
 //
 // 只比较**解码器一定会输出**的字段，否则正常交易会被误拦：
 //   * 不比 `from`：解码器不输出 sender，而是直接断言转出方必须是 owner（否则抛错）。
@@ -117,7 +119,9 @@ export function isBase58(s) {
 //     交易里根本不含钱包地址，解码器无法输出 `to`。收款方由 `destAta` + `mint` 唯一确定——
 //     build() 已校验 destAta === ATA(mint, 收款钱包)，二者是密码学绑定，改收款方必然改 destAta。
 //     SOL 转账则由解码器输出的 `to` 参与比对（见下）。
-const COMMON_KEY_FIELDS = ["asset", "amount", "mint", "destAta", "sourceAccount", "priorityMicroLamports"];
+//   * 比 `cuLimit`：ComputeBudget SetComputeUnitLimit 的数值决定优先费上限（手续费≈CU×单价），
+//     必须参与比对，否则把 CU 上限改大即可放大手续费。
+const COMMON_KEY_FIELDS = ["asset", "amount", "mint", "destAta", "sourceAccount", "priorityMicroLamports", "cuLimit"];
 
 /**
  * Compare the review-time summary against the freshly re-decoded summary of the tx about to be signed.
@@ -141,6 +145,24 @@ export function summariesMatch(reviewed, decoded) {
   if (a.asset === "TOKEN" && (!decoded.destAta || !decoded.mint)) {
     return { ok: false, reason: "复核失败：未能从交易中解析出代币收款账户或 mint" };
   }
+  return { ok: true, reason: "" };
+}
+
+/**
+ * Assert an instruction set has the exact shape a single transfer is allowed to have.
+ * Defends against the decoder being fooled by *duplicate* instructions: if the decoder only
+ * remembers the last transfer, an attacker could prepend "transfer to X" before the real one and
+ * the decoded summary would look legitimate. We instead require at most ONE transfer, ONE ATA
+ * create, ONE SetComputeUnitLimit and ONE SetComputeUnitPrice.
+ * counts: { transfers, ataCreates, cuLimits, cuPrices } as observed by the instruction walk.
+ * Returns { ok, reason }.
+ */
+export function checkInstructionShape({ transfers, ataCreates, cuLimits, cuPrices }) {
+  if (transfers !== 1) return { ok: false, reason: `交易必须且只能包含 1 笔转账（实际 ${transfers} 笔）` };
+  if (ataCreates > 1) return { ok: false, reason: `创建 ATA 指令最多 1 条（实际 ${ataCreates} 条）` };
+  if (cuLimits > 1) return { ok: false, reason: `设置 CU 上限的指令最多 1 条（实际 ${cuLimits} 条）` };
+  if (cuPrices > 1) return { ok: false, reason: `设置优先费单价的指令最多 1 条（实际 ${cuPrices} 条）` };
+  // ATA 创建与转账资产需匹配：SOL 转账不该伴随创建 ATA
   return { ok: true, reason: "" };
 }
 

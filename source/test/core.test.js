@@ -64,6 +64,28 @@ test("summariesMatch: fails closed on missing summaries", () => {
   assert.equal(C.summariesMatch({ summary: {} }, {}).ok, false);
 });
 
+test("summariesMatch: CU limit participates — raising it must fail (fee amplification)", () => {
+  const base = { asset: "TOKEN", amount: "1", mint: "M", destAta: "A", sourceAccount: "S", priorityMicroLamports: "1000", cuLimit: "60000" };
+  assert.equal(C.summariesMatch({ summary: base }, { ...base }).ok, true);
+  // 把 CU 上限从 60000 改成 1400000（≈23 倍手续费上限）必须被拦
+  assert.equal(C.summariesMatch({ summary: base }, { ...base, cuLimit: "1400000" }).ok, false);
+  // 凭空加上 cuLimit 也必须被拦
+  const noCu = { ...base }; delete noCu.cuLimit;
+  assert.equal(C.summariesMatch({ summary: noCu }, { ...base, cuLimit: "60000" }).ok, false);
+});
+
+test("checkInstructionShape: exactly one transfer; at most one of each aux instruction", () => {
+  assert.equal(C.checkInstructionShape({ transfers: 1, ataCreates: 0, cuLimits: 0, cuPrices: 0 }).ok, true);
+  assert.equal(C.checkInstructionShape({ transfers: 1, ataCreates: 1, cuLimits: 1, cuPrices: 1 }).ok, true);
+  // 0 笔或多笔转账都不合法（多笔是"前置一笔给攻击者"绕过解码器的攻击面）
+  assert.equal(C.checkInstructionShape({ transfers: 0, ataCreates: 0, cuLimits: 0, cuPrices: 0 }).ok, false);
+  assert.equal(C.checkInstructionShape({ transfers: 2, ataCreates: 0, cuLimits: 0, cuPrices: 0 }).ok, false);
+  // 重复的 ATA / CU 指令一律拒绝
+  assert.equal(C.checkInstructionShape({ transfers: 1, ataCreates: 2, cuLimits: 0, cuPrices: 0 }).ok, false);
+  assert.equal(C.checkInstructionShape({ transfers: 1, ataCreates: 0, cuLimits: 2, cuPrices: 0 }).ok, false);
+  assert.equal(C.checkInstructionShape({ transfers: 1, ataCreates: 0, cuLimits: 0, cuPrices: 2 }).ok, false);
+});
+
 test("regression (audit): TOKEN transfer to an EXISTING ATA must not be blocked", () => {
   // 收款方 ATA 已存在时交易里没有"创建 ATA"指令，解码器无法得出钱包地址 → decoded.to 缺失。
   // 复核必须仍然通过；收款方由 destAta+mint 锁定（sign() 另用冻结的钱包地址重推 ATA 校验）。

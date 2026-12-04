@@ -11,7 +11,18 @@
 | uuid | 8.3.2 | **11.1.1** | GHSA-w5hq-g745-h8pq（v3/v5/v6 传入 buf 时缺少边界检查） |
 | stream-json | 1.9.1 | **3.9.0** | GHSA-528h-pc64-c93x / GHSA-hqr4-qq8f-hg3x / GHSA-mjw6-4jj6-33hc（DoS ×2、原型污染） |
 
-配置见 `package.json` 的 `pnpm.overrides`。两者都是间接依赖：`@solana/web3.js → jayson → {uuid, stream-json}`。
+配置见 `package.json` 的 `pnpm.overrides`，**只作用于 jayson、且写死精确版本**（不跨包、不用 `^` 范围）：
+
+```json
+"pnpm": {
+  "overrides": {
+    "jayson>uuid": "11.1.1",
+    "jayson>stream-json": "3.9.0"
+  }
+}
+```
+
+两者都是 `@solana/web3.js → jayson → {uuid, stream-json}` 的间接依赖。**刻意不用全局 override**：rpc-websockets 声明需要 `uuid@^14`，全局降级会把它从 14 拉到 11；限定 `jayson>` 后实测 `jayson→uuid=11.1.1`、`rpc-websockets→uuid=14.0.3`，各取所需。
 
 **兼容性已实测验证**（不只是看版本号）：
 
