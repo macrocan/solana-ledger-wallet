@@ -199,9 +199,41 @@ test("regression (review #3): a new send is never allowed while a tx is pending 
 test("classifyBroadcastError: only preflight rejections count as 'never sent'", () => {
   assert.equal(C.classifyBroadcastError(new Error("Transaction simulation failed: Blockhash not found")), "PRESEND_FAILED");
   assert.equal(C.classifyBroadcastError(new Error("failed to send transaction: signature verification failed")), "PRESEND_FAILED");
+  assert.equal(C.classifyBroadcastError(new Error("This transaction has already been processed")), "PRESEND_FAILED");
   assert.equal(C.classifyBroadcastError(new Error("Failed to fetch")), "UNKNOWN");
   assert.equal(C.classifyBroadcastError(new Error("503 Service Unavailable")), "UNKNOWN");
   assert.equal(C.classifyBroadcastError(new Error("network timeout")), "UNKNOWN");
+});
+
+test("broadcastProbeDecision: 'sent' on any hit; 'not_sent' only after a clean all-missing window", () => {
+  const N = C.BROADCAST_PROBE_ATTEMPTS;
+  // 任一命中即认定已发出
+  assert.equal(C.broadcastProbeDecision({ observations: ["missing", "found"], attempt: 2 }), "sent");
+  // 单次 missing 不足以放行，窗口未满继续
+  assert.equal(C.broadcastProbeDecision({ observations: ["missing"], attempt: 1 }), "keep_probing");
+  // 整个窗口全都干净 missing → 才判未发出
+  const allMissing = Array(N).fill("missing");
+  assert.equal(C.broadcastProbeDecision({ observations: allMissing, attempt: N }), "not_sent");
+  // 窗口内有 error 且无命中 → 不可证明未发出，转 unknown（绝不放行重发）
+  const withError = Array(N).fill("missing"); withError[1] = "error";
+  assert.equal(C.broadcastProbeDecision({ observations: withError, attempt: N }), "unknown");
+  // 窗口未满但已出现 error → 继续探测（可能后续命中）
+  assert.equal(C.broadcastProbeDecision({ observations: ["error"], attempt: 1 }), "keep_probing");
+  // error 后又命中 → sent
+  assert.equal(C.broadcastProbeDecision({ observations: ["error", "found"], attempt: 2 }), "sent");
+});
+
+test("regression (audit): a tx forwarded-but-not-yet-processed is not re-sent on a single miss", () => {
+  // 模拟分发型中继：前 2 次探测 missing（已转发未处理），第 3 次才查到
+  const N = C.BROADCAST_PROBE_ATTEMPTS;
+  const obs = [];
+  let verdict;
+  for (let i = 0; i < N; i++) {
+    obs.push(i < 2 ? "missing" : "found");
+    verdict = C.broadcastProbeDecision({ observations: obs, attempt: i + 1 });
+    if (verdict === "sent" || verdict === "not_sent" || verdict === "unknown") break;
+  }
+  assert.equal(verdict, "sent", "延迟处理后最终查到时应判已发出，不能中途按未发出删记录");
 });
 
 test("decideStatus: confirmed / failed / expired / still pending", () => {

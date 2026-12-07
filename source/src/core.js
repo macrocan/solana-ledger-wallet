@@ -321,13 +321,45 @@ export function mustLockSession(state) {
 /**
  * Decide what a sendRawTransaction error means.
  * Preflight simulation failures are reported by the RPC *before* it forwards the tx,
- * so those are definitely not on the network. Anything else: assume it may have gone out.
+ * so those are likely not on the network. Note "likely", not "certainly": a forwarding relay
+ * or a buggy RPC can report a preflight failure AFTER it already forwarded the tx. Callers must
+ * NOT treat PRESEND_FAILED as proof of non-delivery — they must probe the chain first
+ * (see broadcastProbeDecision) before deleting the record and allowing a re-send.
  */
 export function classifyBroadcastError(err) {
   const msg = String(err?.message ?? err ?? "");
-  if (/simulation failed|Transaction simulation failed|Blockhash not found|invalid transaction|signature verification failed/i.test(msg))
+  if (/simulation failed|Transaction simulation failed|Blockhash not found|invalid transaction|signature verification failed|already been processed|already processed/i.test(msg))
     return S.PRESEND_FAILED;
   return S.UNKNOWN;
+}
+
+// 广播被拒后探测链上是否已发出的重试参数：交易可能"已转发但尚未被节点处理"，
+// 单次查询可能落空。给一个短窗口反复探测，任一命中即认定已发出。
+export const BROADCAST_PROBE_ATTEMPTS = 4;
+export const BROADCAST_PROBE_INTERVAL_MS = 1500;
+
+/**
+ * Decide what to do after probing the original signature following a PRESEND_FAILED broadcast.
+ * observations: array of probe results so far; each is one of:
+ *   "found"     — getSignatureStatuses returned a value for this signature
+ *   "missing"   — queried ok, signature not found
+ *   "error"     — the query itself failed (inconclusive)
+ * attempt:      how many probes have been performed so far (>=1)
+ * attempts:     total probes the caller intends to perform
+ * Returns one of:
+ *   "sent"          — the tx is on the network; poll for confirmation, never re-send
+ *   "not_sent"      — a full window of probes all cleanly confirmed absence; safe to allow re-send
+ *   "keep_probing"  — window not exhausted and inconclusive so far; keep going
+ *   "unknown"       — window exhausted but at least one probe errored; cannot prove absence,
+ *                     must NOT allow re-send — caller should fall back to normal status polling
+ * A single "missing" hit is never proof: we require ALL probes to be a clean "missing".
+ */
+export function broadcastProbeDecision({ observations, attempt, attempts = BROADCAST_PROBE_ATTEMPTS }) {
+  if (observations.includes("found")) return "sent";
+  const hadError = observations.includes("error");
+  if (attempt < attempts) return "keep_probing";
+  // window exhausted
+  return hadError ? "unknown" : "not_sent";
 }
 
 // blockhash 过期判定。RPC 背后常是负载均衡（Helius / QuickNode），getBlockHeight 与

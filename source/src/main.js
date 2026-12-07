@@ -441,29 +441,40 @@ async function broadcast(record, first) {
   } catch (e) {
     const next = C.classifyBroadcastError(e);
     if (next === C.S.PRESEND_FAILED && first) {
-      // 不能让 RPC 一句"simulation failed"就认定交易没发出——它可能已经转发。
-      // 放行重发之前，先用原签名查一次链上：只有确认查不到，才当作"未进入网络"。
-      log(`广播被拒，先核对链上是否已发出：${e?.message || e}`, "warn");
-      let onChain;
-      try {
-        const st = await s.connection.getSignatureStatuses([record.signature], { searchTransactionHistory: true });
-        onChain = st.value[0];
-      } catch (probeErr) {
-        // 查询本身失败：无法确认，按"未知"处理，绝不删记录、绝不放行重发
-        log(`核对链上失败：${probeErr?.message || probeErr}。按结果未知处理，继续轮询原签名`, "warn");
-        if (job.state !== C.S.UNKNOWN) setState(C.S.UNKNOWN);
+      // 不能让 RPC 一句"simulation failed"就认定交易没发出——它可能已经转发，只是还没被处理
+      // （分发型中继、有缺陷的 RPC 会先转发再报错）。在放行重发之前，给一个短窗口反复探测原签名；
+      // 只有整个窗口都干净地查不到，才当作"未进入网络"。
+      log(`广播被拒，核对链上是否已发出：${e?.message || e}`, "warn");
+      const obs = [];
+      let verdict = "keep_probing";
+      for (let i = 0; i < C.BROADCAST_PROBE_ATTEMPTS; i++) {
+        if (i > 0) await new Promise((r) => setTimeout(r, C.BROADCAST_PROBE_INTERVAL_MS));
+        if (active !== record) return; // 期间被取消/替换，停手（gen 仅在 startPolling 内定义，此处用 active 判定）
+        try {
+          const st = await s.connection.getSignatureStatuses([record.signature], { searchTransactionHistory: true });
+          obs.push(st.value[0] ? "found" : "missing");
+        } catch (probeErr) {
+          obs.push("error");
+          log(`核对链上失败：${probeErr?.message || probeErr}`, "warn");
+        }
+        verdict = C.broadcastProbeDecision({ observations: obs, attempt: i + 1 });
+        if (verdict === "sent" || verdict === "not_sent" || verdict === "unknown") break;
+      }
+      if (verdict === "sent") {
+        log(`链上已存在该签名，交易实际已发出，继续等待确认`, "warn");
+        if (job.state !== C.S.PENDING) setState(C.S.PENDING);
         startPolling(record);
         return;
       }
-      if (!onChain) {
-        log(`广播被拒且链上未见该签名（交易未进入网络）：${e?.message || e}`, "err");
+      if (verdict === "not_sent") {
+        log(`广播被拒且整个探测窗口内链上均未见该签名（交易未进入网络）：${e?.message || e}`, "err");
         localStorage.removeItem(C.jobStorageKey(record.cluster, record.owner)); active = null;
         setState(C.S.PRESEND_FAILED);
         return;
       }
-      // 链上已存在该签名 → 其实发出去了，转入正常轮询
-      log(`链上已存在该签名，交易实际已发出，继续等待确认`, "warn");
-      if (job.state !== C.S.PENDING) setState(C.S.PENDING);
+      // 窗口内有过查询失败 → 无法证明没发出，按"未知"处理，绝不删记录、绝不放行重发
+      log(`核对链上结论不确定（窗口内有查询失败），按结果未知处理，继续轮询原签名`, "warn");
+      if (job.state !== C.S.UNKNOWN) setState(C.S.UNKNOWN);
       startPolling(record);
       return;
     }
